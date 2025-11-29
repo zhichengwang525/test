@@ -82,3 +82,53 @@ class RmsNorm(nn.Module):
     def forward(self, x):
         rms = x.pow(2).mean(-1, keepdim=True).add(self.eps).rsqrt()
         return x * rms * self.weight
+
+def precomput_freqs_cis(dim:int, 
+                        end:int=int(32*1024), 
+                        rope_base:float=1e6,
+                        rope_scaling:Optional[dict]=None):
+# 最初的Rope
+    freqs = 1.0 / rope_base**(torch.arange(0, dim, 2)[:dim//2].float()/dim)
+    if rope_scaling is not None:
+        orig_maX, factor, beta_fast, beta_slow = (
+            rope_scaling.get("original_max_position_embeddings", 2048),
+            rope_scaling.get("factor", 4),
+            rope_scaling.get("beta_fast", 4),
+            rope_scaling.get("beta_slow", 1),
+        )
+
+    # 计算corr_dim
+        corr_dim = next((i for i in range(dim//2) if 2 * math.pi / freqs[i] > orig_max), dim//2)
+        power = torch.arange(0, dim//2, device = freqs.device).float() / (max(dim//2-1, 1))
+
+    # 计算beta
+        beta = beta_slow + (beta_fast - beta_slow) * power 
+
+    # 计算scale
+        scale = torch.where(
+            torch.arange(dim//2, device = freqs.device) < corr_dim,
+            (beta*factor-beta+1)/(beta*factor),
+            1.0/factor
+        )
+    # 应用scale
+        freqs = freqs * scale
+    # 生成位置索引，与频率相乘
+    t = torch.arange(end, device = freqs.device)
+    freqs = torch.outer(t, freqs).float() # [end, dim//2]
+    # 返回一个cos和sin
+    freqs_cos = torch.cos(freqs).repeat_interleave(2,dim=-1)
+    freqs_sin = torch.sin(freqs).repeat_interleave(2,dim=-1)
+    return freqs_cos, freqs_sin 
+
+def apply_ratary_pos_emb(q, k, cos, sin, unsqueeze_dim = 1):
+    # -x[..., x.shape[-1]//2:]取后半部分加负号
+    # x[..., :x.shape[-1]//2]取前半部分
+    def rotate_half(x):
+        return torch.cat([-x[..., x.shape[-1]//2:], x[..., :x.shape[-1]//2]], 
+                         dim = -1)
+    # 应用旋转位置编码
+    # x_rotated = x*cos + rotate_half(x)*sin
+    # unsqueeze用于后续维度扩展
+    q_embed = (q*cos.unsqueeze(unsqueeze_dim) + rotate_half(q)*sin.unsqueeze(unsqueeze_dim))
+    k_embed = (k*cos.unsqueeze(unsqueeze_dim) + rotate_half(k)*sin.unsqueeze(unsqueeze_dim))
+    return q_embed, k_embed
