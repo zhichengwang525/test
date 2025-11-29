@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 import math 
 from typing import Optional, Tuple
+from .activate_functions import ACT2FN
 
 class MokioMindConfig(PretrainedConfig):
     model_type = "mokiomind"
@@ -219,3 +220,39 @@ class Attention(nn.Module):
     output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
     output = self.resid_dropout(self.out_proj(output))
     return output, past_kv
+class FeedForward(nn.Module):
+    def __init__(self, args: MokoMindConfig):
+        super().__init__()
+        if args.intermediate_size is None:
+            intermediate_size = int(args.hidden_size * 8/3)
+            args.intermediate_size = 64 * ((intermediate_size + 63) // 64)
+
+        self.up_proj = nn.Linear(args.hidden_size, args.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
+        self.gate_proj = nn.Linear(args.hidden_size, args.intermediate_size, bias=False)
+
+        self.dropout = nn.Dropout(args.dropout)
+        self.act_fn = ACT2FN[args.hidden_act]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.dropout(self.down_proj(self.act_fn(self.up_proj(x)) * self.gate_proj(x)))
+
+class MokioMindBlock(nn.Module):
+    def __init__(self, layer_id:int, config:MokioMindConfig):
+        super().__init__()
+        self.num_attention_heads = config.num_attention_heads 
+        self.hidden_size = config.hidden_size
+        self.head_dim = self.hidden_size // self.num_attention_heads
+        self.self_attn = Attention(config)
+
+        self.layer_id = layer_id
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.mlp = FeedForward(config)
+
+    def forward(self, hidden_states, position_embeddings, past_key_value=None, 
+                use_cache = False, attention_mask = None):
+        residual = hidden_states
+        hidden_states, present_key_value = self.self_attn(
+            
+        )
